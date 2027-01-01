@@ -43,6 +43,24 @@ def _connection(provider: str, together_key: Optional[str]):
     return base, key or "local", local
 
 
+TOGETHER_MODEL = "moonshotai/Kimi-K3"
+
+
+def _json_mode_rejected(exc: APIStatusError) -> bool:
+    if exc.status_code not in (400, 422):
+        return False
+    if exc.param == "response_format":
+        return True
+    body = exc.body if isinstance(exc.body, dict) else {}
+    detail = body.get("detail")
+    if isinstance(detail, list):
+        return any(isinstance(item, dict) and item.get("loc") in
+                   (["body", "response_format"], ["response_format"]) for item in detail)
+    message = str(body.get("message") or detail or "").lower()
+    return bool(re.search(r"response[_ -]format|json[_ -](mode|object)", message)
+                and re.search(r"unsupported|not support|not (allowed|permitted)|unknown|unrecognized", message))
+
+
 class LLMClient:
     def __init__(self, *, together_key: Optional[str] = None):
         # Keep existing Together installations on the same route, even if an
@@ -50,7 +68,8 @@ class LLMClient:
         default = "together" if os.getenv("TOGETHER_API_KEY") else "openai"
         provider = "together" if together_key else os.getenv("MANIMBOT_PROVIDER", default)
         base, key, local = _connection(provider, together_key)
-        defaults = {"together": "moonshotai/Kimi-K2.5", "openai": "gpt-4.1"}
+        self.provider = provider
+        defaults = {"together": TOGETHER_MODEL, "openai": "gpt-4.1"}
         self.model = os.getenv("MANIMBOT_MODEL", defaults.get(provider, "")).strip()
         if not self.model:
             raise ValueError("Set MANIMBOT_MODEL to the model or deployment ID")
@@ -69,22 +88,35 @@ class LLMClient:
             self.client.organization = None
             self.client.project = None
 
-    def _complete(self, messages: list, max_tokens: int, *, structured: bool = False) -> str:
+    def _complete(self, messages: list, max_tokens: int, *,
+                  structured: bool = False, retry_code: bool = False) -> str:
         options = dict(
             model=self.model, messages=messages, temperature=self.temperature,
             top_p=0.9, max_tokens=self.max_tokens or max_tokens,
         )
+        if self.provider == "together" and self.model == TOGETHER_MODEL:
+            # Leave the output budget for the plan or code, not hidden reasoning.
+            options["extra_body"] = {"reasoning": {"enabled": False}}
         if structured:
             options["response_format"] = {"type": "json_object"}
+        client = self.client
+        if retry_code:
+            client = client.with_options(max_retries=2)
+            if self.provider != "openai":
+                # A copied SDK client can read OpenAI settings from the environment again.
+                client.organization = None
+                client.project = None
         try:
-            response = self.client.chat.completions.create(**options)
+            response = client.chat.completions.create(**options)
         except APIStatusError as exc:
-            # Only retry when the server explicitly rejected JSON mode.
-            if (structured and exc.status_code in (400, 422)
-                    and exc.param == "response_format"
-                    and exc.code in ("unsupported_parameter", "unsupported_value")):
+            if structured and _json_mode_rejected(exc):
                 return self._complete(messages, max_tokens)
-            raise RuntimeError(f"Chat request failed (HTTP {exc.status_code})") from None
+            code = str(exc.code or "")
+            suffix = ""
+            if code != client.api_key and re.fullmatch(r"[A-Za-z0-9_.-]{1,64}", code):
+                suffix = f", {code}"
+            model = self.model if re.fullmatch(r"[a-zA-Z0-9_./:-]{1,160}", self.model) else "configured model"
+            raise RuntimeError(f"Chat request failed for {model} (HTTP {exc.status_code}{suffix})") from None
         except APIError:
             raise RuntimeError("Chat request failed. Check the model server.") from None
         content = response.choices[0].message.content if response.choices else None
@@ -93,7 +125,7 @@ class LLMClient:
         return content
 
     def generate_code(self, messages: list, max_tokens: int = 8000) -> str:
-        return self._complete(messages, max_tokens)
+        return self._complete(messages, max_tokens, retry_code=True)
 
     def generate_json(self, messages: list, max_tokens: int = 2000) -> str:
         content = self._complete(messages, max_tokens, structured=True)

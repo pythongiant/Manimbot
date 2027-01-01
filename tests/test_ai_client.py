@@ -1,6 +1,7 @@
 import json
 import os
 import unittest
+from secrets import token_hex
 from unittest.mock import patch
 
 import httpx
@@ -69,7 +70,7 @@ class TestClient(unittest.TestCase):
                 self.assertEqual(data["max_tokens"], 300)
                 self.assertEqual(data["temperature"], 0)
 
-    def test_existing_users_keep_their_model_and_key(self):
+    def test_together_uses_k3_without_spending_the_output_budget_on_reasoning(self):
         os.environ["TOGETHER_API_KEY"] = "test-original"
         original = self.client(TogetherAIClient, api_key=os.environ["TOGETHER_API_KEY"])
         for client in (self.client(), original):
@@ -77,7 +78,12 @@ class TestClient(unittest.TestCase):
             req = self.calls[-1]
             self.assertEqual(req.url.host, "api.together.ai")
             self.assertEqual(req.headers["Authorization"], "Bearer test-original")
-            self.assertEqual(json.loads(req.content)["model"], "moonshotai/Kimi-K2.5")
+            data = json.loads(req.content)
+            self.assertEqual(data["model"], "moonshotai/Kimi-K3")
+            self.assertEqual(data["reasoning"], {"enabled": False})
+            self.assertEqual(data["max_tokens"], 8000)
+            self.assertNotIn("OpenAI-Organization", req.headers)
+            self.assertNotIn("OpenAI-Project", req.headers)
 
     def test_custom_route_does_not_borrow_openai_key(self):
         os.environ.update(MANIMBOT_PROVIDER="compatible", MANIMBOT_MODEL="local")
@@ -124,3 +130,63 @@ class TestClient(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     self.client()
         self.assertEqual(self.calls, [])
+
+    def test_custom_model_keeps_its_own_options(self):
+        os.environ.update(MANIMBOT_PROVIDER="together", MANIMBOT_MODEL="other/model")
+        os.environ["TOGETHER_API_KEY"] = token_hex()
+        self.client().generate_json(self.messages)
+        data = json.loads(self.calls[0].content)
+        self.assertNotIn("reasoning", data)
+        self.assertEqual(data["model"], "other/model")
+        self.assertEqual(data["max_tokens"], 2000)
+
+    @patch("time.sleep")
+    def test_code_retries_twice_but_planner_does_not(self, sleep):
+        client = self.client()
+        self.replies.extend(httpx.Response(status, json={"error": {"message": "busy"}})
+                            for status in (429, 503))
+        self.assertEqual(client.generate_code(self.messages), '{"ok":true}')
+        self.assertEqual(len(self.calls), 3)
+        self.assertEqual(len({r.content for r in self.calls}), 1)
+        self.replies.append(httpx.Response(503, json={"error": {"message": "busy"}}))
+        with self.assertRaisesRegex(RuntimeError, "503"):
+            client.generate_json(self.messages)
+        self.assertEqual(len(self.calls), 4)
+        self.replies.extend(httpx.Response(503, json={"error": {"message": "busy"}})
+                            for _ in range(3))
+        with self.assertRaisesRegex(RuntimeError, "503"):
+            client.generate_code(self.messages)
+        self.assertEqual(len(self.calls), 7)
+
+    @patch("time.sleep")
+    def test_json_fallback_is_single_shot_even_on_busy_servers(self, sleep):
+        for status, error in [
+            (422, {"detail": [{"loc": ["body", "response_format"], "type": "extra_forbidden"}]}),
+            (400, {"error": {"message": "JSON mode is not supported by this model"}}),
+            (400, {"error": {"param": "response_format", "code": "invalid_request_error"}}),
+        ]:
+            with self.subTest(status=status):
+                self.calls.clear()
+                self.replies.extend([httpx.Response(status, json=error),
+                                     httpx.Response(503, json={"error": {"message": "busy"}})])
+                with self.assertRaisesRegex(RuntimeError, "503"):
+                    self.client().generate_json(self.messages)
+                self.assertEqual(len(self.calls), 2)
+                self.assertNotIn("response_format", json.loads(self.calls[1].content))
+
+    def test_error_identifies_model_and_code_without_echoing_message(self):
+        for status, code in [(404, "model_not_found"), (422, "invalid input"), (401, "test-openai")]:
+            self.replies.append(httpx.Response(status, json={"error": {
+                "code": code, "message": "private prompt"
+            }}))
+            with self.assertRaises(RuntimeError) as raised:
+                self.client().generate_json(self.messages)
+            msg = str(raised.exception)
+            self.assertIn("gpt-4.1", msg)
+            self.assertIn(str(status), msg)
+            self.assertNotIn("private prompt", msg)
+            self.assertNotIn("invalid input", msg)
+            self.assertNotIn("test-openai", msg)
+            if status == 404:
+                self.assertIn(code, msg)
+        self.assertEqual(len(self.calls), 3)

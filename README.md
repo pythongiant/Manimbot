@@ -62,9 +62,9 @@ pip install -r requirements.txt
 
 #### 3. Choose one model server
 
-Put one configuration in `.env` or export the variables in your shell. Remove unused keys from the example. The selected server receives the animation brief, planning context and any code or render errors sent for repair.
+Put one configuration in `.env` or export the variables in your shell. Uncomment only the lines for your chosen server. The selected server receives the animation brief, planning context and any code or render errors sent for repair.
 
-- **Existing Together installations** only need `TOGETHER_API_KEY`. They keep `moonshotai/Kimi-K2.5` and take precedence over an unrelated OpenAI key when no provider is selected.
+- **Existing Together installations** only need `TOGETHER_API_KEY`. The default is [`moonshotai/Kimi-K3`](https://docs.together.ai/docs/serverless-models) with [reasoning disabled](https://docs.together.ai/docs/inference/chat/reasoning) to keep the output budget available for the answer. A Together key takes precedence over an unrelated OpenAI key when no provider is selected.
 - **OpenAI** uses `OPENAI_API_KEY` and defaults to `gpt-4.1` when no Together key is set. Set `MANIMBOT_PROVIDER=openai` to choose it explicitly. The SDK reads `OPENAI_ORG_ID` and `OPENAI_PROJECT_ID` only for requests to OpenAI.
 - **Azure OpenAI** uses `MANIMBOT_PROVIDER=azure`, `AZURE_OPENAI_API_KEY`, `MANIMBOT_BASE_URL=https://YOUR-RESOURCE.openai.azure.com/openai/v1/` and the deployment name as `MANIMBOT_MODEL`. This uses the v1 API.
 
@@ -78,7 +78,7 @@ MANIMBOT_MODEL=local-model
 
 A hosted Chat Completions server needs an HTTPS base URL including its API prefix, its own `MANIMBOT_API_KEY` and the exact model ID. Change or remove the key when switching servers. Do not include `/chat/completions` in the base URL. Remove the custom settings to switch back.
 
-Choose a model that accepts `temperature`, `top_p` and `max_tokens`. Optional `MANIMBOT_TEMPERATURE` defaults to 0.7. Set a positive `MANIMBOT_MAX_TOKENS` to override output size for all stages. Zero or unset preserves the planner and code generator defaults. A second request without JSON mode is made only if the server explicitly rejects that option.
+Choose a model that accepts `temperature`, `top_p` and `max_tokens`. Optional `MANIMBOT_TEMPERATURE` defaults to 0.7. Set a positive `MANIMBOT_MAX_TOKENS` to override output size for all stages. Zero or unset preserves the planner and code generator defaults. The planner does not retry timeouts or transient failures. It makes one plain-text fallback request if a 400 or 422 identifies JSON mode as the problem. Code generation and debugging allow up to two SDK retries. After an ambiguous timeout these can incur additional charges.
 
 To check the request formats without calling a provider or rendering a scene, run `python -m unittest discover -s tests`.
 
