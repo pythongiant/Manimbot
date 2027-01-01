@@ -8,7 +8,7 @@ from dotenv import load_dotenv
 PROJECT_ROOT = Path(__file__).parent
 sys.path.insert(0, str(PROJECT_ROOT))
 
-from generator.ai_client import TogetherAIClient
+from generator.ai_client import LLMClient
 from agents.orchestrator import Orchestrator
 
 
@@ -17,8 +17,6 @@ def load_environment():
     env_path = PROJECT_ROOT / ".env"
     if env_path.exists():
         load_dotenv(env_path)
-    else:
-        print("Warning: .env file not found. Set TOGETHER_API_KEY env var.")
 
 
 def main():
@@ -26,10 +24,10 @@ def main():
 
     # Initialize AI client
     try:
-        ai_client = TogetherAIClient()
+        ai_client = LLMClient()
     except ValueError as e:
         print(f"Error: {e}")
-        print("\nCreate a .env file with: TOGETHER_API_KEY=your_key_here")
+        print("\nSee the provider settings in README.md.")
         sys.exit(1)
 
     # Get user request

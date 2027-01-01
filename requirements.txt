@@ -2,7 +2,8 @@
 manim>=0.18.0
 
 # API and Network
-together
+openai>=1.65,<3
+httpx>=0.25,<1
 
 # Environment Configuration
 python-dotenv
