@@ -1,57 +1,106 @@
-"""
-TogetherAI API Client for generating Manim code
-"""
+"""Chat client shared by the planner, code generator and debugger."""
+
 import json
 import os
 import re
 from typing import Optional
-from together import Together
+from urllib.parse import urlsplit
+
+import httpx
+from openai import APIError, APIStatusError, OpenAI
 
 
-class TogetherAIClient:
-    """Client for interacting with TogetherAI API"""
-    
-    def __init__(self, api_key: Optional[str] = None):
-        """
-        Initialize the TogetherAI client
-        
-        Args:
-            api_key: TogetherAI API key. If None, will use TOGETHER_API_KEY env var
-        """
-        self.api_key = api_key or os.getenv("TOGETHER_API_KEY")
-        if not self.api_key:
-            raise ValueError("TOGETHER_API_KEY environment variable not set")
-        
-        self.client = Together(api_key=self.api_key)
-        self.model = "moonshotai/Kimi-K2.5"
-    
-    def generate_code(self, messages: list, max_tokens: int = 8000) -> str:
-        """
-        Generate code using TogetherAI API
+def _connection(provider: str, together_key: Optional[str]):
+    base = os.getenv("MANIMBOT_BASE_URL", "").strip().rstrip("/")
+    if provider in ("openai", "together") and base:
+        raise ValueError("Set MANIMBOT_PROVIDER=compatible for a custom MANIMBOT_BASE_URL")
 
-        Args:
-            messages: List of message dictionaries with 'role' and 'content'
-            max_tokens: Maximum tokens to generate
+    local = False
+    if provider == "together":
+        base, variable = "https://api.together.ai/v1", "TOGETHER_API_KEY"
+    elif provider == "openai":
+        base, variable = "https://api.openai.com/v1", "OPENAI_API_KEY"
+        if os.getenv("OPENAI_BASE_URL", base).rstrip("/") != base:
+            raise ValueError("Use MANIMBOT_PROVIDER=compatible for a custom OpenAI endpoint")
+    elif provider in ("compatible", "azure"):
+        url = urlsplit(base)
+        local = url.hostname in ("localhost", "127.0.0.1", "::1")
+        if (not url.hostname or url.username is not None or url.query or url.fragment
+                or not (url.scheme == "https" or (local and url.scheme == "http"))):
+            raise ValueError("MANIMBOT_BASE_URL requires HTTPS or a local HTTP server")
+        if provider == "azure":
+            if not url.hostname.endswith(".openai.azure.com") or url.path != "/openai/v1":
+                raise ValueError("Expected an Azure OpenAI resource URL ending in /openai/v1")
+            variable = "AZURE_OPENAI_API_KEY"
+        else:
+            variable = "MANIMBOT_API_KEY"
+    else:
+        raise ValueError("Unknown MANIMBOT_PROVIDER")
 
-        Returns:
-            Generated code as string
-        """
+    key = together_key or os.getenv(variable, "").strip()
+    if not key and not local:
+        raise ValueError(f"Set {variable} for the selected provider")
+    return base, key or "local", local
+
+
+class LLMClient:
+    def __init__(self, *, together_key: Optional[str] = None):
+        # Keep existing Together installations on the same route, even if an
+        # unrelated tool has exported an OpenAI key in the same shell.
+        default = "together" if os.getenv("TOGETHER_API_KEY") else "openai"
+        provider = "together" if together_key else os.getenv("MANIMBOT_PROVIDER", default)
+        base, key, local = _connection(provider, together_key)
+        defaults = {"together": "moonshotai/Kimi-K2.5", "openai": "gpt-4.1"}
+        self.model = os.getenv("MANIMBOT_MODEL", defaults.get(provider, "")).strip()
+        if not self.model:
+            raise ValueError("Set MANIMBOT_MODEL to the model or deployment ID")
         try:
-            response = self.client.chat.completions.create(
-                model=self.model,
-                messages=messages,
-                max_tokens=max_tokens,
-                temperature=0.7,
-                top_p=0.9
-            )
+            self.temperature = float(os.getenv("MANIMBOT_TEMPERATURE", "0.7"))
+            self.max_tokens = int(os.getenv("MANIMBOT_MAX_TOKENS", "0"))
+        except ValueError:
+            raise ValueError("Check MANIMBOT_TEMPERATURE and MANIMBOT_MAX_TOKENS") from None
+        if not 0 <= self.temperature <= 2 or self.max_tokens < 0:
+            raise ValueError("Expected temperature in [0, 2] and a non-negative token limit")
+        self.client = OpenAI(
+            api_key=key, base_url=base, max_retries=0,
+            http_client=httpx.Client(follow_redirects=False, trust_env=not local),
+        )
+        if provider != "openai":
+            self.client.organization = None
+            self.client.project = None
 
-            if response.choices and len(response.choices) > 0:
-                return response.choices[0].message.content
-            else:
-                raise ValueError("Unexpected response format from TogetherAI API")
+    def _complete(self, messages: list, max_tokens: int, *, structured: bool = False) -> str:
+        options = dict(
+            model=self.model, messages=messages, temperature=self.temperature,
+            top_p=0.9, max_tokens=self.max_tokens or max_tokens,
+        )
+        if structured:
+            options["response_format"] = {"type": "json_object"}
+        try:
+            response = self.client.chat.completions.create(**options)
+        except APIStatusError as exc:
+            # Only retry when the server explicitly rejected JSON mode.
+            if (structured and exc.status_code in (400, 422)
+                    and exc.param == "response_format"
+                    and exc.code in ("unsupported_parameter", "unsupported_value")):
+                return self._complete(messages, max_tokens)
+            raise RuntimeError(f"Chat request failed (HTTP {exc.status_code})") from None
+        except APIError:
+            raise RuntimeError("Chat request failed. Check the model server.") from None
+        content = response.choices[0].message.content if response.choices else None
+        if not content or not content.strip():
+            raise RuntimeError("The model returned no text")
+        return content
 
-        except Exception as e:
-            raise RuntimeError(f"API request failed: {str(e)}")
+    def generate_code(self, messages: list, max_tokens: int = 8000) -> str:
+        return self._complete(messages, max_tokens)
+
+    def generate_json(self, messages: list, max_tokens: int = 2000) -> str:
+        content = self._complete(messages, max_tokens, structured=True)
+        try:
+            return self._extract_json_text(content)
+        except json.JSONDecodeError:
+            raise RuntimeError("The model did not return valid JSON") from None
 
     def _extract_json_text(self, raw: str) -> str:
         """Strip thinking tags and markdown fences, return the JSON string."""
@@ -62,36 +111,6 @@ class TogetherAIClient:
         json.loads(text)
         return text
 
-    def generate_json(self, messages: list, max_tokens: int = 2000) -> str:
-        """
-        Generate a JSON response. Tries response_format first, then falls back
-        to a regular call if the model doesn't support structured output.
-
-        Returns:
-            Raw response string containing valid JSON.
-        """
-        # Attempt 1: structured output via response_format
-        try:
-            response = self.client.chat.completions.create(
-                model=self.model,
-                messages=messages,
-                max_tokens=max_tokens,
-                temperature=0.7,
-                top_p=0.9,
-                response_format={"type": "json_object"},
-            )
-            content = response.choices[0].message.content
-            return self._extract_json_text(content)
-        except (json.JSONDecodeError, Exception):
-            pass
-
-        # Attempt 2: regular call without response_format (model may ignore it)
-        try:
-            content = self.generate_code(messages, max_tokens=max_tokens)
-            return self._extract_json_text(content)
-        except Exception as e:
-            raise RuntimeError(f"JSON generation failed: {str(e)}")
-    
     def generate_manim_scene(self, user_request: str, context_messages: list = None) -> str:
         """
         Generate a Manim scene based on user request
@@ -229,3 +248,14 @@ Output ONLY the corrected Python code."""
         })
         
         return self.generate_code(messages)
+
+
+class TogetherAIClient(LLMClient):
+    """Retain the original constructor for callers supplying a Together key."""
+
+    def __init__(self, api_key: Optional[str] = None):
+        key = api_key or os.getenv("TOGETHER_API_KEY")
+        if not key:
+            raise ValueError("TOGETHER_API_KEY environment variable not set")
+        super().__init__(together_key=key)
+        self.api_key = key

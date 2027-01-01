@@ -23,7 +23,7 @@ pip install -r requirements.txt
 ### 2. Set Up API Key
 ```bash
 cp .env.example .env
-# Edit .env and add your TogetherAI API key
+# Choose one configuration below and remove unused example values
 ```
 
 ### 3. Run
@@ -60,19 +60,27 @@ cd ManimAiGen
 pip install -r requirements.txt
 ```
 
-#### 3. Configure API Key
+#### 3. Choose one model server
 
-1. Get a TogetherAI API key from [together.ai](https://www.together.ai/)
+Put one configuration in `.env` or export the variables in your shell. Remove unused keys from the example. The selected server receives the animation brief, planning context and any code or render errors sent for repair.
 
-2. Create a `.env` file in the project root:
-```bash
-cp .env.example .env
+- **Existing Together installations** only need `TOGETHER_API_KEY`. They keep `moonshotai/Kimi-K2.5` and take precedence over an unrelated OpenAI key when no provider is selected.
+- **OpenAI** uses `OPENAI_API_KEY` and defaults to `gpt-4.1` when no Together key is set. Set `MANIMBOT_PROVIDER=openai` to choose it explicitly. The SDK reads `OPENAI_ORG_ID` and `OPENAI_PROJECT_ID` only for requests to OpenAI.
+- **Azure OpenAI** uses `MANIMBOT_PROVIDER=azure`, `AZURE_OPENAI_API_KEY`, `MANIMBOT_BASE_URL=https://YOUR-RESOURCE.openai.azure.com/openai/v1/` and the deployment name as `MANIMBOT_MODEL`. This uses the v1 API.
+
+For a local vLLM server, use the model ID it serves. A loopback server that accepts unauthenticated requests needs no key.
+
+```dotenv
+MANIMBOT_PROVIDER=compatible
+MANIMBOT_BASE_URL=http://127.0.0.1:8000/v1
+MANIMBOT_MODEL=local-model
 ```
 
-3. Edit `.env` and add your API key:
-```
-TOGETHER_API_KEY=your_actual_api_key_here
-```
+A hosted Chat Completions server needs an HTTPS base URL including its API prefix, its own `MANIMBOT_API_KEY` and the exact model ID. Change or remove the key when switching servers. Do not include `/chat/completions` in the base URL. Remove the custom settings to switch back.
+
+Choose a model that accepts `temperature`, `top_p` and `max_tokens`. Optional `MANIMBOT_TEMPERATURE` defaults to 0.7. Set a positive `MANIMBOT_MAX_TOKENS` to override output size for all stages. Zero or unset preserves the planner and code generator defaults. A second request without JSON mode is made only if the server explicitly rejects that option.
+
+To check the request formats without calling a provider or rendering a scene, run `python -m unittest discover -s tests`.
 
 ## Usage
 
@@ -131,10 +139,8 @@ manim -qh generated_scenes/your_scene.py YourSceneClassName
 ## Troubleshooting
 
 ### API Key Error
-```
-Error: TOGETHER_API_KEY environment variable not set
-```
-**Solution:** Make sure your `.env` file exists and contains the API key
+
+Check the selected provider and its key variable. A custom server never inherits the OpenAI or Together key. No provider fallback occurs on authentication failure.
 
 ### Manim Not Found
 ```
